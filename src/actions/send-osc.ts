@@ -1,3 +1,4 @@
+
 import streamDeck, {
 	action,
 	SingletonAction,
@@ -7,6 +8,7 @@ import streamDeck, {
 	type DidReceiveSettingsEvent,
 	type KeyAction,
 	type KeyDownEvent,
+	type KeyUpEvent,
 	type SendToPluginEvent,
 	type WillAppearEvent,
 	type WillDisappearEvent,
@@ -25,6 +27,8 @@ import {
 	dialPercent,
 	resolveAddress,
 	resolveArgs,
+	resolveReleaseAddress,
+	resolveReleaseArgs,
 	resolveDial,
 	resolveKeepAlive,
 	resolveTarget,
@@ -59,8 +63,6 @@ type Instance = {
 };
 
 const instances = new Map<string, Instance>();
-
-
 
 @action({ UUID: "de.shells.osc.pluginaction" })
 export class SendOscCommand extends SingletonAction<OscSettings> {
@@ -99,13 +101,54 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 	// Keys
 	// -----------------------------------------------------------------------
 
+	/**
+	 * Sends the configured OSC message when the Stream Deck button is pressed.
+	 */
 	public override async onKeyDown(ev: KeyDownEvent<OscSettings>): Promise<void> {
 		const settings = ev.payload.settings;
-		const result = await this.#send(ev.action.id, settings, resolveArgs(settings));
+
+		const result = await this.#send(
+			ev.action.id,
+			settings,
+			resolveArgs(settings),
+		);
 
 		if (result.ok) {
 			await ev.action.showOk();
 		} else {
+			await ev.action.showAlert();
+		}
+	}
+
+	/**
+	 * Sends the configured OSC message when the Stream Deck button is released.
+	 *
+	 * Release arguments are independent of press arguments.
+	 * The release address falls back to the normal OSC address when unset.
+	 */
+	public override async onKeyUp(ev: KeyUpEvent<OscSettings>): Promise<void> {
+		const settings = ev.payload.settings;
+
+		// Don't send anything on release unless release arguments or
+		// a separate release address have been configured.
+		const hasReleaseArgs = Array.isArray(settings.ReleaseArgs);
+
+		const hasReleaseAddress =
+			typeof settings.ReleaseAddress === "string" &&
+			settings.ReleaseAddress.trim() !== "";
+
+		if (!hasReleaseArgs && !hasReleaseAddress) {
+			return;
+		}
+
+		const result = await this.#send(
+			ev.action.id,
+			settings,
+			resolveReleaseArgs(settings),
+			resolveReleaseAddress(settings),
+		);
+
+		if (!result.ok) {
 			await ev.action.showAlert();
 		}
 	}
@@ -129,7 +172,12 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 
 		// Show the new value immediately; only the message itself is coalesced,
 		// so the touchscreen still tracks the dial one-to-one.
-		await this.#feedback(ev.action, settings, String(instance.value), dialPercent(instance.value, range));
+		await this.#feedback(
+			ev.action,
+			settings,
+			String(instance.value),
+			dialPercent(instance.value, range),
+		);
 
 		if (instance.flushTimer !== undefined) {
 			return;
@@ -152,12 +200,23 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 			const instance = this.#instance(ev.action.id);
 			instance.value = clampDial(settings.DialPressValue, range);
 
-			await this.#feedback(ev.action, settings, String(instance.value), dialPercent(instance.value, range));
+			await this.#feedback(
+				ev.action,
+				settings,
+				String(instance.value),
+				dialPercent(instance.value, range),
+			);
+
 			await this.#sendDialValue(ev.action.id, settings, instance.value);
 			return;
 		}
 
-		const result = await this.#send(ev.action.id, settings, resolveArgs(settings));
+		const result = await this.#send(
+			ev.action.id,
+			settings,
+			resolveArgs(settings),
+		);
+
 		if (!result.ok) {
 			await ev.action.showAlert();
 		}
@@ -174,7 +233,9 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		}
 
 		const replaced: OscArgSetting[] = args.map((arg, index) =>
-			index === range.argIndex ? { type: driven.type, value: String(value) } : arg,
+			index === range.argIndex
+				? { type: driven.type, value: String(value) }
+				: arg,
 		);
 
 		await this.#send(id, settings, replaced);
@@ -186,14 +247,28 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 
 	public override async onSendToPlugin(ev: SendToPluginEvent<JsonValue, OscSettings>): Promise<void> {
 		const payload = ev.payload;
-		if (typeof payload !== "object" || payload === null || !("event" in payload) || payload.event !== "test") {
+
+		if (
+			typeof payload !== "object" ||
+			payload === null ||
+			!("event" in payload) ||
+			payload.event !== "test"
+		) {
 			return;
 		}
 
 		const settings = await ev.action.getSettings();
-		const result = await this.#send(ev.action.id, settings, resolveArgs(settings));
 
-		await streamDeck.ui.sendToPropertyInspector({ event: "testResult", ...result });
+		const result = await this.#send(
+			ev.action.id,
+			settings,
+			resolveArgs(settings),
+		);
+
+		await streamDeck.ui.sendToPropertyInspector({
+			event: "testResult",
+			...result,
+		});
 	}
 
 	// -----------------------------------------------------------------------
@@ -204,6 +279,7 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		id: string,
 		settings: OscSettings,
 		argSettings: OscArgSetting[],
+		addressOverride?: string,
 	): Promise<{ ok: boolean; message: string }> {
 		let packet: Buffer;
 		let target: { host: string; port: number };
@@ -211,30 +287,48 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		try {
 			target = resolveTarget(settings);
 
-			const { address, warning } = normaliseAddress(resolveAddress(settings));
+			// Use the optional address override for release messages.
+			// Otherwise use the normal button OSC address.
+			const { address, warning } = normaliseAddress(
+				addressOverride ?? resolveAddress(settings),
+			);
+
 			const instance = this.#instance(id);
+
 			if (warning && !instance.warnedAboutAddress) {
 				instance.warnedAboutAddress = true;
 				logger.warn(warning);
 			}
 
-			const args: OscArg[] = argSettings.map((arg, index) => parseArg(arg, index));
+			const args: OscArg[] = argSettings.map((arg, index) =>
+				parseArg(arg, index),
+			);
+
 			packet = encodeMessage(address, args);
 		} catch (error) {
 			// A malformed configuration. Sending a partial message would be worse
 			// than sending none: it is a different message, not a degraded one.
 			const message = error instanceof OscError ? error.message : String(error);
+
 			logger.error(`Not sending: ${message}`);
+
 			return { ok: false, message };
 		}
 
 		try {
 			await sender.send(packet, target.host, target.port);
+
 			logger.debug(`Sent ${packet.length} bytes to ${target.host}:${target.port}`);
-			return { ok: true, message: `Sent ${packet.length} bytes to ${target.host}:${target.port}` };
+
+			return {
+				ok: true,
+				message: `Sent ${packet.length} bytes to ${target.host}:${target.port}`,
+			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
+
 			logger.error(`Send to ${target.host}:${target.port} failed: ${message}`);
+
 			return { ok: false, message };
 		}
 	}
@@ -252,10 +346,15 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		const instance = this.#instance(surface.id);
 
 		const watch = resolveWatch(settings);
+
 		if (watch !== null) {
-			instance.subscription = receiver.subscribe(watch.port, watch.address, (message) => {
-				void this.#onIncoming(surface, settings, message);
-			});
+			instance.subscription = receiver.subscribe(
+				watch.port,
+				watch.address,
+				(message) => {
+					void this.#onIncoming(surface, settings, message);
+				},
+			);
 		}
 
 		// Devices differ wildly here: a mixing desk may want a subscribe message
@@ -263,9 +362,13 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		// plenty of software needs none. So it is configuration, not a special
 		// case per device.
 		const keepAlive = resolveKeepAlive(settings);
+
 		if (keepAlive !== null) {
-			const tick = (): void => void this.#sendBare(surface.id, settings, keepAlive.address);
+			const tick = (): void =>
+				void this.#sendBare(surface.id, settings, keepAlive.address);
+
 			tick();
+
 			instance.keepAlive = setInterval(tick, keepAlive.seconds * 1000);
 			instance.keepAlive.unref?.();
 		}
@@ -273,14 +376,17 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 
 	#detach(id: string): void {
 		const instance = instances.get(id);
+
 		if (instance === undefined) {
 			return;
 		}
 
 		instance.subscription?.dispose();
+
 		if (instance.keepAlive !== undefined) {
 			clearInterval(instance.keepAlive);
 		}
+
 		if (instance.flushTimer !== undefined) {
 			clearTimeout(instance.flushTimer);
 		}
@@ -288,8 +394,13 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		instances.delete(id);
 	}
 
-	async #onIncoming(surface: Surface, settings: OscSettings, message: DecodedMessage): Promise<void> {
+	async #onIncoming(
+		surface: Surface,
+		settings: OscSettings,
+		message: DecodedMessage,
+	): Promise<void> {
 		const watch = resolveWatch(settings);
+
 		if (watch === null) {
 			return;
 		}
@@ -305,7 +416,13 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		}
 
 		const range = resolveDial(settings);
-		await this.#feedback(surface, settings, text, numeric === null ? undefined : dialPercent(numeric, range));
+
+		await this.#feedback(
+			surface,
+			settings,
+			text,
+			numeric === null ? undefined : dialPercent(numeric, range),
+		);
 	}
 
 	// -----------------------------------------------------------------------
@@ -317,6 +434,7 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 		if (resolveWatch(settings) === null && !surface.isDial()) {
 			return;
 		}
+
 		await this.#feedback(surface, settings, "—", undefined);
 	}
 
@@ -341,6 +459,7 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 					value: text,
 					indicator: { value: percent ?? 0 },
 				});
+
 				return;
 			}
 
@@ -350,16 +469,24 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 				await surface.setImage(keyImage(text, percent));
 			}
 		} catch (error) {
-			logger.warn(`Could not update the display: ${error instanceof Error ? error.message : error}`);
+			logger.warn(
+				`Could not update the display: ${error instanceof Error ? error.message : error}`,
+			);
 		}
 	}
 
 	#instance(id: string): Instance {
 		let instance = instances.get(id);
+
 		if (instance === undefined) {
-			instance = { value: 0, warnedAboutAddress: false };
+			instance = {
+				value: 0,
+				warnedAboutAddress: false,
+			};
+
 			instances.set(id, instance);
 		}
+
 		return instance;
 	}
 }
@@ -373,7 +500,11 @@ export class SendOscCommand extends SingletonAction<OscSettings> {
 function keyImage(text: string, percent: number | undefined): string {
 	const safe = text.replace(/[<>&]/g, "").slice(0, 7);
 	const size = safe.length > 5 ? 24 : safe.length > 3 ? 30 : 38;
-	const filled = percent === undefined ? 0 : Math.max(0, Math.min(124, (124 * percent) / 100));
+
+	const filled =
+		percent === undefined
+			? 0
+			: Math.max(0, Math.min(124, (124 * percent) / 100));
 
 	const bar =
 		percent === undefined
